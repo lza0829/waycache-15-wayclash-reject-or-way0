@@ -26,6 +26,8 @@ const NAV_GROUPS = [
       { to: "/batch", label: "成批轨检" },
       { to: "/waves", label: "时序采样" },
       { to: "/synth", label: "综合净查" },
+      { to: "/wayclash", label: "双路冲突" },
+      { to: "/clashflip", label: "冲突翻转" },
       { to: "/verdict", label: "联检终评" },
     ],
   },
@@ -53,10 +55,10 @@ function safeText(val) {
 }
 
 function cellBadgeClass(text) {
-  if (text === "通过" || text === "合规" || text === "命中" || text === "全套通过" || text === "正常返回" || text === "已清除") {
+  if (text === "通过" || text === "合规" || text === "命中" || text === "全套通过" || text === "正常返回" || text === "已清除" || text === "对调成立" || text === "同规则" || text === "维持续绿" || text === "未串改" || text === "独立") {
     return "cell-pill tone-ok";
   }
-  if (text === "未通过" || text === "异常" || text === "报错返回" || text === "超时触发" || text === "已锁存") {
+  if (text === "未通过" || text === "异常" || text === "报错返回" || text === "超时触发" || text === "已锁存" || text === "失配" || text === "未对调" || text === "被串改" || text === "单路对照异常") {
     return "cell-pill tone-bad";
   }
   if (text === "缺失回填" || text === "缺失触发替换" || text === "整行回填" || text === "缺失") {
@@ -475,9 +477,31 @@ export default function App() {
           <Route path="/maint" element={<ViewPage endpoint="/api/maint" title="清行冲刷" runLabel="运行维护冲刷验证" />} />
           <Route path="/watchdog" element={<ViewPage endpoint="/api/watchdog" title="总线守望" runLabel="运行异常守望验证" />} />
           <Route path="/dual" element={<ViewPage endpoint="/api/dual" title="双核隔墙" runLabel="运行双通道隔离验证" />} />
-          <Route path="/batch" element={<ViewPage endpoint="/api/batch" title="成批轨检" runLabel="重跑全部六套激励" />} />
+          <Route path="/batch" element={<ViewPage endpoint="/api/batch" title="成批轨检" runLabel="重跑全部八套激励" />} />
           <Route path="/waves" element={<ViewPage endpoint="/api/waves" title="时序采样" runLabel="重新采样仿真波形" />} />
           <Route path="/synth" element={<ViewPage endpoint="/api/synth" title="综合净查" runLabel="执行逻辑综合净查" />} />
+          <Route
+            path="/wayclash"
+            element={
+              <ViewPage
+                endpoint="/api/wayclash"
+                title="双路冲突"
+                runLabel="重跑冲突处置验证"
+                secondaryTitle="规则翻转后样本成品字对调"
+              />
+            }
+          />
+          <Route
+            path="/clashflip"
+            element={
+              <ViewPage
+                endpoint="/api/wayclash/flip"
+                title="冲突翻转"
+                runLabel="翻转规则并冷启动重跑"
+                secondaryTitle="翻转后样本成品字对调"
+              />
+            }
+          />
           <Route path="/verdict" element={<ViewPage endpoint="/api/verdict" title="联检终评" runLabel="一键全量联检" />} />
         </Routes>
       </main>

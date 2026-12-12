@@ -58,14 +58,34 @@ def api_decode(addr: str = Query(default="0x000D")):
     return _sanitize(views.decode_view(addr))
 
 
+@app.get("/api/wayclash")
+def api_wayclash_get():
+    return _sanitize(views.wayclash_view(force_run=False))
+
+
+@app.post("/api/wayclash")
+def api_wayclash_run():
+    return _sanitize(views.wayclash_view(force_run=True))
+
+
+@app.get("/api/wayclash/flip")
+def api_wayclash_flip_get():
+    return _sanitize(views.wayclash_flip_view(force_run=False))
+
+
+@app.post("/api/wayclash/flip")
+def api_wayclash_flip_run():
+    return _sanitize(views.wayclash_flip_view(force_run=True))
+
+
 @app.get("/api/lookup")
-def api_lookup_get():
-    return _sanitize(views.lookup_view(force_run=False))
+def api_lookup_get(policy: str | None = Query(default=None)):
+    return _sanitize(views.lookup_view(force_run=False, policy=policy))
 
 
 @app.post("/api/lookup")
-def api_lookup_run():
-    return _sanitize(views.lookup_view(force_run=True))
+def api_lookup_run(policy: str | None = Query(default=None)):
+    return _sanitize(views.lookup_view(force_run=True, policy=policy))
 
 
 @app.get("/api/evict")

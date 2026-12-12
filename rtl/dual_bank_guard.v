@@ -27,6 +27,9 @@ module dual_bank_guard (
     input  wire                  a_mem_rsp_err,
     output wire [15:0]           a_cnt_miss,
     output wire [15:0]           a_cnt_wb,
+    output wire                  a_conflict_lamp,
+    output wire [15:0]           a_cnt_way_conflict,
+    output wire                  a_conflict_delivered,
 
     // 通道乙请求与应答
     input  wire                  b_req_valid,
@@ -49,7 +52,10 @@ module dual_bank_guard (
     input  wire [`WC_DATA_W-1:0] b_mem_rsp_rdata,
     input  wire                  b_mem_rsp_err,
     output wire [15:0]           b_cnt_miss,
-    output wire [15:0]           b_cnt_wb
+    output wire [15:0]           b_cnt_wb,
+    output wire                  b_conflict_lamp,
+    output wire [15:0]           b_cnt_way_conflict,
+    output wire                  b_conflict_delivered
 );
     waycache_top u_bank_alpha (
         .clk              (clk),
@@ -64,6 +70,10 @@ module dual_bank_guard (
         .rsp_rdata        (a_rsp_rdata),
         .rsp_hit          (a_rsp_hit),
         .rsp_err          (a_rsp_err),
+        .conflict_lamp    (a_conflict_lamp),
+        .conflict_policy_reject (),
+        .conflict_delivered (a_conflict_delivered),
+        .dbg_conflict     (),
         .mem_req_valid    (a_mem_req_valid),
         .mem_req_write    (a_mem_req_write),
         .mem_req_addr     (a_mem_req_addr),
@@ -83,7 +93,7 @@ module dual_bank_guard (
         .cnt_miss         (a_cnt_miss),
         .cnt_wb           (a_cnt_wb),
         .cnt_maint        (),
-        .cnt_way_conflict (),
+        .cnt_way_conflict (a_cnt_way_conflict),
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),
@@ -103,6 +113,10 @@ module dual_bank_guard (
         .rsp_rdata        (b_rsp_rdata),
         .rsp_hit          (b_rsp_hit),
         .rsp_err          (b_rsp_err),
+        .conflict_lamp    (b_conflict_lamp),
+        .conflict_policy_reject (),
+        .conflict_delivered (b_conflict_delivered),
+        .dbg_conflict     (),
         .mem_req_valid    (b_mem_req_valid),
         .mem_req_write    (b_mem_req_write),
         .mem_req_addr     (b_mem_req_addr),
@@ -122,7 +136,7 @@ module dual_bank_guard (
         .cnt_miss         (b_cnt_miss),
         .cnt_wb           (b_cnt_wb),
         .cnt_maint        (),
-        .cnt_way_conflict (),
+        .cnt_way_conflict (b_cnt_way_conflict),
         .dbg_state        (),
         .dbg_victim_way   (),
         .dbg_hit_way      (),

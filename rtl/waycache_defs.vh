@@ -35,4 +35,13 @@
 // 下级慢存握手超时默认拍数上限
 `define WC_WATCHDOG_LIMIT 16'd64
 
+// 双路同组同时命中冲突的处置策略（编译期选择）
+// 默认“双路冲突拒交”：冲突当拍点亮告警灯并拒绝交付成品数据字；
+// 定义 WC_WAYCLASH_WAY0 后切换为“冲突听路零”：按路零数据正常交出读数。
+`ifdef WC_WAYCLASH_WAY0
+`define WC_CONFLICT_REJECT_DEFAULT 1'b0
+`else
+`define WC_CONFLICT_REJECT_DEFAULT 1'b1
+`endif
+
 `endif

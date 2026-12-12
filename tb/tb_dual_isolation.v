@@ -22,6 +22,9 @@ module tb_dual_isolation;
     reg a_mem_req_ready, a_mem_rsp_valid, b_mem_req_ready, b_mem_rsp_valid;
     reg [31:0] a_mem_rsp_rdata, b_mem_rsp_rdata;
     wire [15:0] a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb;
+    wire        a_conflict_lamp, a_conflict_delivered;
+    wire        b_conflict_lamp, b_conflict_delivered;
+    wire [15:0] a_cnt_way_conflict, b_cnt_way_conflict;
 
     reg [31:0] mem_a [0:1023];
     reg [31:0] mem_b [0:1023];
@@ -51,6 +54,9 @@ module tb_dual_isolation;
         .a_mem_rsp_err   (1'b0),
         .a_cnt_miss      (a_cnt_miss),
         .a_cnt_wb        (a_cnt_wb),
+        .a_conflict_lamp (a_conflict_lamp),
+        .a_cnt_way_conflict (a_cnt_way_conflict),
+        .a_conflict_delivered (a_conflict_delivered),
         .b_req_valid     (b_req_valid),
         .b_req_ready     (b_req_ready),
         .b_req_op        (b_req_op),
@@ -70,7 +76,10 @@ module tb_dual_isolation;
         .b_mem_rsp_rdata (b_mem_rsp_rdata),
         .b_mem_rsp_err   (1'b0),
         .b_cnt_miss      (b_cnt_miss),
-        .b_cnt_wb        (b_cnt_wb)
+        .b_cnt_wb        (b_cnt_wb),
+        .b_conflict_lamp (b_conflict_lamp),
+        .b_cnt_way_conflict (b_cnt_way_conflict),
+        .b_conflict_delivered (b_conflict_delivered)
     );
 
     initial clk = 1'b0;
@@ -152,8 +161,73 @@ module tb_dual_isolation;
         run_a(`WC_OP_READ,  14'h0010, 32'd0);
         if (a_rsp_rdata !== 32'hA1A1_0010 || a_cnt_wb < 16'd1) errors = errors + 1;
 
-        $display("SUMMARY a_miss=%0d a_wb=%0d b_miss=%0d b_wb=%0d errors=%0d",
-                 a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb, errors);
+        // 核心隔离核验：向通道甲直接布设同组双命中冲突，通道乙保持常态单路命中。
+        // 双线程并行对照：甲冲突告警灯点亮（私有读数），乙告警灯不得被串改，
+        // 且甲的冲突处置（拒交/听路零）与乙的单路命中口径彼此独立。
+        begin : clash_isolation
+            integer guard;
+`ifdef WC_WAYCLASH_WAY0
+            // 听路零：甲应交付路零冲突字
+            @(negedge clk);
+            dut.u_bank_alpha.u_tag_array.tag_w0[4]   = 8'h00;
+            dut.u_bank_alpha.u_tag_array.valid_w0[4] = 1'b1;
+            dut.u_bank_alpha.u_tag_array.tag_w1[4]   = 8'h00;
+            dut.u_bank_alpha.u_tag_array.valid_w1[4] = 1'b1;
+            dut.u_bank_alpha.u_data_array.bank0[{4'd4, 2'd0}] = 32'hA1A1_0010;
+            dut.u_bank_alpha.u_data_array.bank1[{4'd4, 2'd0}] = 32'hA1A1_DEAD;
+`else
+            @(negedge clk);
+            dut.u_bank_alpha.u_tag_array.tag_w0[4]   = 8'h00;
+            dut.u_bank_alpha.u_tag_array.valid_w0[4] = 1'b1;
+            dut.u_bank_alpha.u_tag_array.tag_w1[4]   = 8'h00;
+            dut.u_bank_alpha.u_tag_array.valid_w1[4] = 1'b1;
+            dut.u_bank_alpha.u_data_array.bank0[{4'd4, 2'd0}] = 32'hA1A1_0010;
+            dut.u_bank_alpha.u_data_array.bank1[{4'd4, 2'd0}] = 32'hA1A1_DEAD;
+`endif
+            @(negedge clk);
+
+            // 双线程并行对照：同拍发起甲乙两路读请求
+            fork
+                run_a(`WC_OP_READ, 14'h0010, 32'd0);
+                run_b(`WC_OP_READ, 14'h0010, 32'd0);
+            join
+
+            $display("CLASH_ISO a_lamp=%0d a_conf=%0d a_del=%0d b_lamp=%0d b_conf=%0d b_del=%0d a_rdata=0x%08x b_rdata=0x%08x",
+                     a_conflict_lamp, a_cnt_way_conflict, a_conflict_delivered,
+                     b_conflict_lamp, b_cnt_way_conflict, b_conflict_delivered,
+                     a_rsp_rdata, b_rsp_rdata);
+
+            // 甲侧冲突告警灯私有读数必须点亮，且冲突计数累加一次
+            if (!a_conflict_lamp || a_cnt_way_conflict !== 16'd1) begin
+                $display("FAIL_ISO 通道甲冲突告警灯私有读数异常 lamp=%0d cnt=%0d", a_conflict_lamp, a_cnt_way_conflict);
+                errors = errors + 1;
+            end
+            // 乙侧单路命中：告警灯必须保持熄灭，冲突计数不得被甲串改
+            if (b_conflict_lamp || b_cnt_way_conflict !== 16'd0) begin
+                $display("FAIL_ISO 通道乙冲突告警被串改 lamp=%0d cnt=%0d", b_conflict_lamp, b_cnt_way_conflict);
+                errors = errors + 1;
+            end
+`ifdef WC_WAYCLASH_WAY0
+            if (!a_conflict_delivered || a_rsp_rdata !== 32'hA1A1_0010) begin
+                $display("FAIL_ISO 甲听路零应交付冲突路零字 got=0x%08x del=%0d", a_rsp_rdata, a_conflict_delivered);
+                errors = errors + 1;
+            end
+`else
+            if (a_conflict_delivered || a_rsp_rdata !== 32'd0) begin
+                $display("FAIL_ISO 甲拒交不应交付成品字 got=0x%08x del=%0d", a_rsp_rdata, a_conflict_delivered);
+                errors = errors + 1;
+            end
+`endif
+            // 乙侧单路命中数据口径不许改动
+            if (!b_rsp_hit || b_rsp_rdata !== 32'hB2B2_0010 || b_conflict_delivered === 1'b0) begin
+                $display("FAIL_ISO 乙单路命中的数据交付口径被改动 hit=%0d rdata=0x%08x del=%0d",
+                         b_rsp_hit, b_rsp_rdata, b_conflict_delivered);
+                errors = errors + 1;
+            end
+        end
+
+        $display("SUMMARY a_miss=%0d a_wb=%0d b_miss=%0d b_wb=%0d a_conf=%0d b_conf=%0d errors=%0d",
+                 a_cnt_miss, a_cnt_wb, b_cnt_miss, b_cnt_wb, a_cnt_way_conflict, b_cnt_way_conflict, errors);
         if (errors == 0) begin
             $display("SIM_PASS dual_isolation");
         end else begin

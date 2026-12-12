@@ -1,8 +1,8 @@
-"""十二页观测工作台视图组装：严格输出结构化字段，杜绝原始数据直出。"""
+"""十四页观测工作台视图组装：严格输出结构化字段，杜绝原始数据直出。"""
 
 from __future__ import annotations
 
-from harness import log_parser, runner, synth_report
+from harness import log_parser, runner, synth_report, wayclash
 
 
 def _ensure_log(script_name: str, log_name: str, force_run: bool = False) -> tuple[bool, str]:
@@ -11,6 +11,29 @@ def _ensure_log(script_name: str, log_name: str, force_run: bool = False) -> tup
         ok = ("SIM_PASS" in existing) or ("SYNTH_PASS" in existing)
         return ok, existing
     return runner.run_script(script_name)
+
+
+def _conflict_policy(policy: str | None = None, force_run: bool = False) -> dict:
+    """解析并（必要时）现场运行当前冲突处置策略，供各页统一锚定。"""
+    code = policy if policy in runner.WAYCLASH_POLICIES else wayclash.active_policy()
+    ok, log, meta = wayclash.load_policy(code, force_run=force_run)
+    samples = wayclash.sample_rows(log, meta)
+    single = wayclash.single_row(log)
+    rule_ok = ok and bool(samples) and all(s["rule_ok"] for s in samples)
+    if single is not None:
+        # 单路命中对照必须维持绿灯：告警灯不亮、正常交付
+        rule_ok = rule_ok and single["hit"] and (not single["lamp"]) and single["delivered"]
+    return {
+        "code": code,
+        "ok": ok,
+        "log": log,
+        "meta": meta,
+        "samples": samples,
+        "single": single,
+        "count": wayclash.conflict_count(log),
+        "rule_ok": rule_ok,
+    }
+
 
 
 def overview_view() -> dict:
@@ -28,15 +51,30 @@ def overview_view() -> dict:
     basic_ok = "SIM_PASS" in basic_log if basic_log else None
     synth_ok = synth_info["passed"] if synth_info else None
 
+    # 冲突条数统计锚定当前处置策略的冲突仿真
+    policy = _conflict_policy()
+    conflict_count = policy["count"]
+    conflict_ok = policy["rule_ok"]
+
     return {
         "title": "缓存概貌",
         "subtitle": "二路组相联片上缓存控制器硬件规格与已装载验证轨迹总览",
-        "status": "pass" if (basic_ok is not False and synth_ok is not False) else "fail",
+        "status": "pass" if (basic_ok is not False and synth_ok is not False and conflict_ok) else "fail",
         "metrics": [
             {"label": "缓存组织", "value": "16 组 × 2 路", "tone": "accent"},
             {"label": "单行字宽", "value": "4 字（16 字节）", "tone": "neutral"},
             {"label": "验证轨迹", "value": f"{len(traces)} 套", "tone": "neutral"},
             {"label": "架构方案", "value": f"{len(profiles)} 组", "tone": "neutral"},
+            {
+                "label": "冲突处置规则",
+                "value": policy["meta"]["label"],
+                "tone": "ok" if conflict_ok else "bad",
+            },
+            {
+                "label": "冲突条数",
+                "value": str(conflict_count),
+                "tone": "bad" if conflict_count else "ok",
+            },
             {
                 "label": "最近综合",
                 "value": "零锁存通过" if synth_ok else ("未运行" if synth_ok is None else "发现异常"),
@@ -47,6 +85,7 @@ def overview_view() -> dict:
             "地址空间采用十四位字地址：高八位作标记，中间四位选组号，低两位定位行内字偏移。",
             "写命中默认采用写回策略并置位脏标志，缺失淘汰脏行时先经四字写回缓冲落盘再回填。",
             "所有仿真激励均配套黄金参考主存，终局冲刷后逐字核对主存真值，并由综合净查把关零锁存器。",
+            f"双路同组同时命中冲突当前遵循“{policy['meta']['label']}”：{policy['meta']['rule_text']}。",
         ],
         "table": {
             "headers": ["编号", "场景轨迹名称", "验证维度"],
@@ -85,10 +124,41 @@ def decode_view(addr_str: str = "0x000D") -> dict:
 
     sample_rows = runner.read_pipe_table(runner.SCENARIOS_DIR / "address_decode_samples.txt")
 
+    # 地址分段页须对该冲突组号作出标注，标注口径锚定当前处置策略
+    policy = _conflict_policy()
+    tagged = {s["label"]: s for s in policy["samples"]}
+
+    def _clash_tag(set_no: str) -> str:
+        for s in policy["samples"]:
+            if str(s["set"]) == str(set_no):
+                return f"冲突组：{policy['meta']['label']}"
+        return "—"
+
+    annotated_rows = []
+    for row in sample_rows:
+        row = list(row)
+        if len(row) >= 3:
+            row[-1] = f"{row[-1]}｜{_clash_tag(row[2])}" if _clash_tag(row[2]) != "—" else row[-1]
+        annotated_rows.append(row)
+
+    # 冲突组号显式标注表
+    tag_rows = []
+    for idx, s in enumerate(policy["samples"], 1):
+        tag_rows.append(
+            [
+                f"第 {s['set']} 组",
+                s["addr"],
+                s["label_cn"],
+                policy["meta"]["label"],
+                "点亮" if s["lamp"] else "熄灭",
+                "同规则" if s["rule_ok"] else "失配",
+            ]
+        )
+
     return {
         "title": "地址分段",
-        "subtitle": "十四位字地址实时切分为标记、组号与行内字位，并展示典型字节写掩码样本",
-        "status": "pass",
+        "subtitle": "十四位字地址实时切分为标记、组号与行内字位，并标注双路冲突所发生的组号",
+        "status": "pass" if (policy["ok"] and policy["rule_ok"]) else "fail",
         "query_addr": f"0x{addr_val:04X}",
         "metrics": [
             {"label": "输入字地址", "value": f"0x{addr_val:04X}", "tone": "accent"},
@@ -96,23 +166,35 @@ def decode_view(addr_str: str = "0x000D") -> dict:
             {"label": "中间四位组号", "value": f"第 {set_idx} 组", "tone": "ok"},
             {"label": "低两位字偏移", "value": f"字位 {word_off}", "tone": "neutral"},
             {"label": "行对齐基址", "value": f"0x{line_base:04X}", "tone": "neutral"},
+            {"label": "冲突处置规则", "value": policy["meta"]["label"], "tone": "ok" if policy["rule_ok"] else "bad"},
         ],
         "highlights": [
             f"字地址 0x{addr_val:04X} 对应字节地址 0x{byte_addr:04X}，落入第 {set_idx} 组的路零与路一并行比对标记 0x{tag_val:02X}。",
             f"整行包含 0x{line_base:04X} 至 0x{line_base + 3:04X} 共四个三十二位字，单次缺失回填按字位零到三顺序载入。",
             "四位字节写掩码按位控制三十二位字内的四个字节通道，未选中字节保持原行内容不变。",
+            f"双路冲突发生于第 0、7、12 组；当前规则“{policy['meta']['label']}”：{policy['meta']['rule_text']}。",
         ],
         "table": {
             "headers": ["字地址", "标记", "组号", "行内字位", "操作", "字节掩码", "预期行为", "场景说明"],
-            "rows": sample_rows,
+            "rows": annotated_rows,
+        },
+        "secondary_table": {
+            "headers": ["冲突组号", "代表字地址", "冲突样本", "处置规则", "告警灯", "规则一致性"],
+            "rows": tag_rows,
         },
     }
 
 
-def lookup_view(force_run: bool = False) -> dict:
+def lookup_view(force_run: bool = False, policy: str | None = None) -> dict:
     ok, log = _ensure_log("run_basic.sh", "basic.log", force_run=force_run)
     cases = log_parser.parse_tagged_lines(log, "CASE")
     summary = log_parser.parse_summary(log)
+
+    if force_run:
+        # 双路命中页重跑时同步重跑当前冲突处置策略，保证告警灯与交付口径同账
+        policy_data = _conflict_policy(policy=policy, force_run=True)
+    else:
+        policy_data = _conflict_policy(policy=policy)
 
     rows = []
     for idx, c in enumerate(cases, 1):
@@ -133,24 +215,196 @@ def lookup_view(force_run: bool = False) -> dict:
             ]
         )
 
+    # 冲突处置明细表：三档冲突样本，成品字有无与告警灯须锚定同一规则
+    conflict_rows = []
+    for idx, s in enumerate(policy_data["samples"], 1):
+        conflict_rows.append(
+            [
+                str(idx),
+                s["label_cn"],
+                s["addr"],
+                f"第 {s['set']} 组",
+                "点亮" if s["lamp"] else "熄灭",
+                "有" if s["delivered"] else "无",
+                s["rdata"] if s["delivered"] else "—",
+                "同规则" if s["rule_ok"] else "失配",
+            ]
+        )
+    if policy_data["single"] is not None:
+        s = policy_data["single"]
+        conflict_rows.append(
+            [
+                str(len(conflict_rows) + 1),
+                s["label_cn"],
+                "—",
+                f"第 {s['set']} 组",
+                "点亮" if s["lamp"] else "熄灭（绿灯）",
+                "有" if s["delivered"] else "无",
+                s["rdata"],
+                "单路对照维持绿灯" if (s["hit"] and not s["lamp"] and s["delivered"]) else "单路对照异常",
+            ]
+        )
+
+    policy_ok = policy_data["ok"] and policy_data["rule_ok"]
     return {
         "title": "双路命中",
-        "subtitle": "冷启填充、同组双路并存、字节掩码局部写命中与终局黄金主存全量核对",
-        "status": "pass" if ok else "fail",
+        "subtitle": "常规查表路径维持原口径；同组双路同时命中冲突按统一处置规则交出读数或拒交",
+        "status": "pass" if (ok and policy_ok) else "fail",
         "metrics": [
             {"label": "验证结论", "value": "全部通过" if ok else "存在偏差", "tone": "ok" if ok else "bad"},
             {"label": "读命中次数", "value": summary.get("rd_hit", "0"), "tone": "accent"},
             {"label": "写命中次数", "value": summary.get("wr_hit", "0"), "tone": "neutral"},
             {"label": "缺失回填", "value": summary.get("miss", "0"), "tone": "neutral"},
-            {"label": "双路重名告警", "value": summary.get("conflict", "0"), "tone": "ok" if summary.get("conflict", "0") == "0" else "bad"},
+            {"label": "冲突处置规则", "value": policy_data["meta"]["label"], "tone": "ok" if policy_ok else "bad"},
+            {"label": "双路冲突条数", "value": str(policy_data["count"]), "tone": "bad" if policy_data["count"] else "ok"},
+            {"label": "冲突告警灯", "value": "点亮" if any(s["lamp"] for s in policy_data["samples"]) else "未点亮", "tone": "warn" if policy_data["count"] else "ok"},
+            {"label": "成品数据字", "value": "拒交不交付" if not policy_data["meta"]["deliver"] else "按路零交出", "tone": "accent"},
         ],
         "highlights": [
             "同组两路装入不同标记后互不淘汰，行内其余三个字偏移随后访问均直接命中。",
             "写命中按四位掩码精准改写局部字节并置脏，终局全片冲刷后慢存与黄金参考主存逐字一致。",
+            f"遇到同组双路同时命中冲突时遵循“{policy_data['meta']['label']}”：{policy_data['meta']['rule_text']}；仅一路正常命中的常规路径不受影响。",
         ],
         "table": {
             "headers": ["序号", "操作", "字地址", "标记", "组号", "字偏移", "查表结果", "字数据", "核对说明"],
             "rows": rows,
+        },
+        "secondary_table": {
+            "headers": ["序号", "冲突样本", "字地址", "组号", "冲突告警灯", "成品数据字", "交付数据", "规则一致性"],
+            "rows": conflict_rows,
+        },
+    }
+
+
+def wayclash_view(force_run: bool = False) -> dict:
+    """双路冲突处置策略页：四档样本与策略翻转的两档对照。"""
+    policy_data = _conflict_policy(force_run=force_run)
+    flip = wayclash.flip_report(force_run=False)
+
+    sample_rows = []
+    for idx, s in enumerate(policy_data["samples"], 1):
+        sample_rows.append(
+            [
+                str(idx),
+                s["label_cn"],
+                s["addr"],
+                f"第 {s['set']} 组",
+                "点亮" if s["lamp"] else "熄灭",
+                "有" if s["delivered"] else "无",
+                s["rdata"] if s["delivered"] else "—",
+                "同规则" if s["rule_ok"] else "失配",
+            ]
+        )
+    single = policy_data["single"]
+    if single is not None:
+        sample_rows.append(
+            [
+                str(len(sample_rows) + 1),
+                single["label_cn"],
+                "—",
+                f"第 {single['set']} 组",
+                "点亮" if single["lamp"] else "熄灭（绿灯）",
+                "有" if single["delivered"] else "无",
+                single["rdata"],
+                "单路对照维持绿灯" if (single["hit"] and not single["lamp"] and single["delivered"]) else "单路对照异常",
+            ]
+        )
+
+    flip_rows = [
+        [
+            f["label_cn"],
+            "有" if f.get("reject_delivered") else "无",
+            "有" if f.get("way0_delivered") else "无",
+            "对调成立" if f["flip"] else "未对调",
+        ]
+        for f in flip["flips"]
+    ]
+
+    meta = policy_data["meta"]
+    return {
+        "title": "双路冲突",
+        "subtitle": "同组两路同时命中冲突的两种互斥处置：拒交不吐成品字，或听路零照常交出读数",
+        "status": "pass" if (policy_data["ok"] and policy_data["rule_ok"] and flip["ok"]) else "fail",
+        "metrics": [
+            {"label": "当前处置规则", "value": meta["label"], "tone": "accent"},
+            {"label": "冲突告警灯", "value": "点亮（示警）", "tone": "warn"},
+            {"label": "成品数据字", "value": "不交付" if not meta["deliver"] else "按路零交付", "tone": "ok"},
+            {"label": "冲突条数", "value": str(policy_data["count"]), "tone": "bad" if policy_data["count"] else "ok"},
+            {"label": "规则翻转对调", "value": "成立" if flip["ok"] else "未成立", "tone": "ok" if flip["ok"] else "bad"},
+            {"label": "单路命中对照", "value": "维持续绿" if (single and single["hit"] and not single["lamp"]) else "异常", "tone": "ok" if (single and single["hit"] and not single["lamp"]) else "bad"},
+        ],
+        "highlights": [
+            f"当前遵循“{meta['label']}”：{meta['rule_text']}。",
+            "靠前组号（第 0 组）、居中组号（第 7 组）、同组两路皆脏（第 12 组）三档冲突样本的告警灯与成品字必须同处一条规则。",
+            "把处置规则翻转到对面后，靠前组号与居中组号两份样本的有无成品字结果同步对调，单路命中对照始终维持绿灯。",
+            "邻核通道的冲突告警状态不得被串改，旁听冲突灯私有读数经双线程并行对照反复核验彼此独立。",
+        ],
+        "table": {
+            "headers": ["序号", "冲突样本", "字地址", "组号", "冲突告警灯", "成品数据字", "交付数据", "规则一致性"],
+            "rows": sample_rows,
+        },
+        "secondary_table": {
+            "headers": ["冲突样本", "拒交样本成品字", "听路零样本成品字", "翻转结论"],
+            "rows": flip_rows,
+        },
+    }
+
+
+def wayclash_flip_view(force_run: bool = False) -> dict:
+    """冲突处置规则翻转与冷启动复跑专项页。"""
+    flip = wayclash.flip_report(force_run=force_run)
+    cold = wayclash.cold_start_agrees() if force_run else None
+    policy_data = _conflict_policy(force_run=force_run)
+
+    flip_rows = [
+        [
+            f["label_cn"],
+            "有" if f.get("reject_delivered") else "无",
+            "有" if f.get("way0_delivered") else "无",
+            "对调成立" if f["flip"] else "未对调",
+        ]
+        for f in flip["flips"]
+    ]
+
+    policy_rows = []
+    for code, res in flip["policies"].items():
+        meta = res["meta"]
+        samples = res["samples"]
+        front = samples.get("front_set0", {})
+        middle = samples.get("middle_set7", {})
+        policy_rows.append(
+            [
+                meta["label"],
+                "通过" if res["ok"] else "未通过",
+                "有" if front.get("delivered") else "无",
+                "有" if middle.get("delivered") else "无",
+                "点亮" if front.get("lamp") else "未点亮",
+            ]
+        )
+
+    cold_ok = True if cold is None else cold["ok"]
+    return {
+        "title": "冲突翻转",
+        "subtitle": "把双路冲突处置规则翻转后，靠前组号与居中组号冲突样本有无成品字须同步对调；冷启动重跑仍认同一套规则",
+        "status": "pass" if (flip["ok"] and cold_ok) else "fail",
+        "metrics": [
+            {"label": "翻转结论", "value": "对调成立" if flip["ok"] else "未对调", "tone": "ok" if flip["ok"] else "bad"},
+            {"label": "复跑方式", "value": "冷启动重跑" if flip["cold"] else "读取既有仿真", "tone": "accent"},
+            {"label": "冷启动一致性", "value": ("一致" if cold_ok else "漂移") if cold is not None else "未复跑", "tone": ("ok" if cold_ok else "bad") if cold is not None else "neutral"},
+            {"label": "当前规则", "value": policy_data["meta"]["label"], "tone": "ok" if policy_data["rule_ok"] else "bad"},
+            {"label": "规则一致性", "value": "贯通" if (flip["ok"] and policy_data["rule_ok"] and cold_ok) else "存在缺口", "tone": "ok" if (flip["ok"] and policy_data["rule_ok"] and cold_ok) else "bad"},
+        ],
+        "highlights": [
+            "拒交策略下冲突样本无成品字，听路零策略下冲突样本按路零交出读数，两者在同一样本上必须相反。",
+            "经历冷启动重跑冲突样本后，联检终评依旧认准同一套冲突拒交或冲突听路零规则，结论不随重跑漂移。",
+        ],
+        "table": {
+            "headers": ["策略", "仿真结论", "靠前组号成品字", "居中组号成品字", "冲突告警灯"],
+            "rows": policy_rows,
+        },
+        "secondary_table": {
+            "headers": ["冲突样本", "拒交样本成品字", "听路零样本成品字", "翻转结论"],
+            "rows": flip_rows,
         },
     }
 
@@ -335,7 +589,25 @@ def dual_view(force_run: bool = False) -> dict:
     ok, log = _ensure_log("run_dual.sh", "dual.log", force_run=force_run)
     a_events = log_parser.parse_tagged_lines(log, "BANK_A")
     b_events = log_parser.parse_tagged_lines(log, "BANK_B")
+    clash_iso = log_parser.parse_tagged_lines(log, "CLASH_ISO")
     summary = log_parser.parse_summary(log)
+    policy = _conflict_policy()
+
+    a_iso = clash_iso[0] if clash_iso else {}
+    b_iso = clash_iso[0] if clash_iso else {}
+    a_lamp = a_iso.get("a_lamp") == "1"
+    b_lamp = b_iso.get("b_lamp") == "1"
+    a_conf = a_iso.get("a_conf", "0")
+    b_conf = b_iso.get("b_conf", "0")
+    a_del = a_iso.get("a_del") == "1"
+    b_del = b_iso.get("b_del") == "1"
+
+    # 双线程并行对照：甲侧冲突告警灯私有读数点亮，乙侧必须保持熄灭且计数不串改
+    iso_ok = bool(clash_iso) and a_lamp and (a_conf == "1") and (not b_lamp) and (b_conf == "0")
+    # 甲侧冲突处置须与全局策略同规则：听路零交付、拒交不交付
+    iso_ok = iso_ok and (a_del == policy["meta"]["deliver"])
+    # 乙侧单路命中口径不许改动
+    iso_ok = iso_ok and b_del
 
     rows = []
     for idx, e in enumerate(a_events, 1):
@@ -345,21 +617,32 @@ def dual_view(force_run: bool = False) -> dict:
 
     return {
         "title": "双核隔墙",
-        "subtitle": "双通道并行访问相同组号与地址，校验标记、数据载荷与写回计数完全隔离",
-        "status": "pass" if ok else "fail",
+        "subtitle": "双通道并行访问相同组号与地址，校验标记、数据载荷、写回计数与冲突告警灯完全隔离",
+        "status": "pass" if (ok and iso_ok) else "fail",
         "metrics": [
-            {"label": "隔离结论", "value": "双通道零串扰" if ok else "发现串扰", "tone": "ok" if ok else "bad"},
+            {"label": "隔离结论", "value": "双通道零串扰" if (ok and iso_ok) else "发现串扰", "tone": "ok" if (ok and iso_ok) else "bad"},
             {"label": "通道甲缺失/写回", "value": f"{summary.get('a_miss', '0')} / {summary.get('a_wb', '0')}", "tone": "accent"},
             {"label": "通道乙缺失/写回", "value": f"{summary.get('b_miss', '0')} / {summary.get('b_wb', '0')}", "tone": "ok"},
+            {"label": "甲冲突灯（私有）", "value": "点亮" if a_lamp else "熄灭", "tone": "warn" if a_lamp else "ok"},
+            {"label": "乙冲突灯（私有）", "value": "点亮" if b_lamp else "熄灭", "tone": "bad" if b_lamp else "ok"},
+            {"label": "冲突处置规则", "value": policy["meta"]["label"], "tone": "ok" if iso_ok else "bad"},
             {"label": "偏差计数", "value": summary.get("errors", "0"), "tone": "ok" if summary.get("errors", "0") == "0" else "bad"},
         ],
         "highlights": [
             "通道甲与通道乙同时向组四地址 0x0010 写入不同数据，各自独立维护标记与脏位。",
             "通道甲随后连续写入同组新标记触发三路冲突写回，通道乙再次读出 0x0010 依旧直接命中且写回计数为零。",
+            f"双线程并行对照核验：甲侧冲突告警灯私有读数点亮、冲突计数为 1，乙侧保持熄灭且计数为零；甲侧处置遵循“{policy['meta']['label']}”。",
         ],
         "table": {
             "headers": ["通道", "步序", "操作", "字地址", "结果", "读出字"],
             "rows": rows,
+        },
+        "secondary_table": {
+            "headers": ["通道", "冲突告警灯", "冲突计数", "成品数据字", "私有读数隔离"],
+            "rows": [
+                ["通道甲", "点亮" if a_lamp else "熄灭", a_conf, "有" if a_del else "无", "独立" if a_lamp else "异常"],
+                ["通道乙", "点亮" if b_lamp else "熄灭", b_conf, "有" if b_del else "无", "未串改" if (not b_lamp and b_conf == "0") else "被串改"],
+            ],
         },
     }
 
@@ -372,6 +655,8 @@ def batch_view(force_run: bool = False) -> dict:
         ("按址失效与全片冲刷", "run_maint.sh", "maint.log"),
         ("总线异常与超时守望", "run_watchdog.sh", "watchdog.log"),
         ("双通道并行隔离对照", "run_dual.sh", "dual.log"),
+        ("双路冲突处置（拒交）", "run_wayclash_reject.sh", "wayclash_reject.log"),
+        ("双路冲突处置（听路零）", "run_wayclash_way0.sh", "wayclash_way0.log"),
     ]
     rows = []
     pass_cnt = 0
@@ -386,7 +671,7 @@ def batch_view(force_run: bool = False) -> dict:
     all_ok = pass_cnt == len(suites)
     return {
         "title": "成批轨检",
-        "subtitle": "六套硬件激励成批核验结果汇总，任意单项失手即标红整批结论",
+        "subtitle": "八套硬件激励成批核验结果汇总，任意单项失手即标红整批结论",
         "status": "pass" if all_ok else "fail",
         "metrics": [
             {"label": "整批结论", "value": "全套通过" if all_ok else "存在未过项", "tone": "ok" if all_ok else "bad"},
@@ -394,8 +679,8 @@ def batch_view(force_run: bool = False) -> dict:
             {"label": "黄金主存核对", "value": "一致" if all_ok else "待复核", "tone": "ok" if all_ok else "bad"},
         ],
         "highlights": [
-            "成批轨检覆盖冷启查表、冲突写回、可调延迟突发、维护清行、总线守望及双通道隔离六条硬件主链。",
-            "每次点击重新核验均会在容器内现场重新编译并执行全部六套硬件激励。",
+            "成批轨检覆盖冷启查表、冲突写回、可调延迟突发、维护清行、总线守望、双通道隔离及双路冲突处置两条主链。",
+            "每次点击重新核验均会在容器内现场重新编译并执行全部八套硬件激励。",
         ],
         "table": {
             "headers": ["编号", "检验套件", "执行脚本", "状态", "摘要"],
@@ -405,12 +690,12 @@ def batch_view(force_run: bool = False) -> dict:
 
 
 def waves_view(force_run: bool = False) -> dict:
-    ok, log = _ensure_log("run_basic.sh", "basic.log", force_run=force_run)
+    ok, log = _ensure_log("run_wayclash_reject.sh", "wayclash_reject.log", force_run=force_run)
     tracks, event_rows = log_parser.parse_wave_tracks(log, limit=48)
 
     return {
         "title": "时序采样",
-        "subtitle": "基础读写仿真前四十八拍关键控制信号阶梯波形与状态机跃迁明细",
+        "subtitle": "冲突处置仿真前四十八拍关键控制信号阶梯波形与状态机跃迁明细（含冲突告警灯）",
         "status": "pass" if (ok and bool(tracks)) else "fail",
         "metrics": [
             {"label": "采样拍数", "value": f"{len(tracks[0]['values']) if tracks else 0} 拍", "tone": "accent"},
@@ -419,7 +704,7 @@ def waves_view(force_run: bool = False) -> dict:
             {"label": "波形来源", "value": "实时仿真采样", "tone": "ok" if ok else "bad"},
         ],
         "highlights": [
-            "上方阶梯波形由真实仿真器按时钟上升沿逐拍采样绘制，直观呈现请求握手、缺失回填与双路命中响应。",
+            "上方阶梯波形由真实仿真器按时钟上升沿逐拍采样绘制，直观呈现请求握手、缺失回填、双路命中与冲突告警动作。",
             "下方状态跃迁明细表过滤了静止空拍，仅列出状态切换、请求发起、应答返回与慢存总线动作时刻。",
         ],
         "wave_tracks": tracks,
@@ -466,33 +751,55 @@ def verdict_view(force_run: bool = False) -> dict:
     batch = batch_view(force_run=False)
     synth = synth_view(force_run=False)
     prof_ok, _ = runner.run_script("check_profiles.sh")
+    flip = wayclash.flip_report(force_run=force_run)
+    policy = _conflict_policy()
 
     batch_ok = batch["status"] == "pass"
     synth_ok = synth["status"] == "pass"
-    final_ok = batch_ok and synth_ok and prof_ok and (all_ok is not False)
+    flip_ok = flip["ok"]
+    final_ok = batch_ok and synth_ok and prof_ok and flip_ok and (all_ok is not False)
+
+    flip_rows = []
+    for f in flip["flips"]:
+        flip_rows.append(
+            [
+                f["label_cn"],
+                "有" if f.get("reject_delivered") else "无",
+                "有" if f.get("way0_delivered") else "无",
+                "对调成立" if f["flip"] else "未对调",
+            ]
+        )
 
     rows = [
-        ["01", "六套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、守望与双通道隔离", "通过" if batch_ok else "未通过"],
+        ["01", "八套黄金主存仿真激励", "覆盖读写、替换、突发回填、维护、守望、双通道隔离与双路冲突处置", "通过" if batch_ok else "未通过"],
         ["02", "可综合零锁存器净查", "全核心模块层级综合，零隐含锁存器且零组合环路", "通过" if synth_ok else "未通过"],
-        ["03", "微架构配置方案完整性", "二十四组架构方案目录与基线配置齐备", "通过" if prof_ok else "未通过"],
+        ["03", "微架构配置方案完整性", "二十六组架构方案目录与基线配置齐备", "通过" if prof_ok else "未通过"],
+        ["04", "冲突处置规则翻转核验", "翻转规则后靠前/居中组号冲突样本有无成品字须同步对调", "通过" if flip_ok else "未通过"],
+        ["05", "冲突处置规则一致性", f"告警灯、成品字、冲突条数、分段标注、旁听冲突灯均锚定“{policy['meta']['label']}”", "通过" if policy["rule_ok"] else "未通过"],
     ]
 
     return {
         "title": "联检终评",
-        "subtitle": "同步验证波形仿真、黄金主存一致性与综合零锁存三项硬指标",
+        "subtitle": "同步验证波形仿真、黄金主存一致性、综合零锁存与冲突处置规则翻转四项硬指标",
         "status": "pass" if final_ok else "fail",
         "metrics": [
             {"label": "终评结论", "value": "全项达标" if final_ok else "尚有缺口", "tone": "ok" if final_ok else "bad"},
-            {"label": "仿真检验", "value": "6/6 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
+            {"label": "仿真检验", "value": "8/8 通过" if batch_ok else "未全过", "tone": "ok" if batch_ok else "bad"},
             {"label": "综合净查", "value": "零锁存" if synth_ok else "未通过", "tone": "ok" if synth_ok else "bad"},
-            {"label": "配置方案", "value": "24 组就绪" if prof_ok else "缺失", "tone": "ok" if prof_ok else "bad"},
+            {"label": "配置方案", "value": "26 组就绪" if prof_ok else "缺失", "tone": "ok" if prof_ok else "bad"},
+            {"label": "冲突规则翻转", "value": "对调成立" if flip_ok else "未对调", "tone": "ok" if flip_ok else "bad"},
+            {"label": "当前冲突规则", "value": policy["meta"]["label"], "tone": "ok" if policy["rule_ok"] else "bad"},
         ],
         "highlights": [
-            "联检终评同时要求全部仿真激励通过、黄金主存零误差、逻辑综合零锁存器与配置目录完整，缺一不可。",
-            "点击上方“一键全量联检”可现场重跑全套仿真与综合流程并刷新所有页面数据。",
+            "联检终评同时要求全部仿真激励通过、黄金主存零误差、逻辑综合零锁存器、配置目录完整与冲突处置规则翻转对调，缺一不可。",
+            "点击上方“一键全量联检”可现场重跑全套仿真与综合流程，并以冷启动方式复跑冲突样本后刷新所有页面数据。",
         ],
         "table": {
             "headers": ["编号", "验收项目", "检验标准", "终评结论"],
             "rows": rows,
+        },
+        "secondary_table": {
+            "headers": ["冲突样本", "拒交样本成品字", "听路零样本成品字", "翻转结论"],
+            "rows": flip_rows,
         },
     }

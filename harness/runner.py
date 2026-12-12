@@ -1,4 +1,4 @@
-"""仿真与综合脚本执行封装。"""
+"""仿真、综合与冲突策略脚本执行封装。"""
 
 from __future__ import annotations
 
@@ -11,8 +11,27 @@ RUNS_DIR = ROOT / "data" / "runs"
 SCENARIOS_DIR = ROOT / "data" / "scenarios"
 PROFILES_DIR = ROOT / "configs" / "profiles"
 
+# 双路同组同时命中冲突的两种处置策略
+WAYCLASH_POLICIES: dict[str, dict[str, str]] = {
+    "wayclash_reject": {
+        "label": "双路冲突拒交",
+        "script": "run_wayclash_reject.sh",
+        "log": "wayclash_reject.log",
+        "define": "",
+        "rule": "reject",
+    },
+    "wayclash_way0": {
+        "label": "冲突听路零",
+        "script": "run_wayclash_way0.sh",
+        "log": "wayclash_way0.log",
+        "define": "-DWC_WAYCLASH_WAY0",
+        "rule": "way0",
+    },
+}
+DEFAULT_POLICY = "wayclash_reject"
 
-def run_script(script_name: str, timeout: int = 180) -> tuple[bool, str]:
+
+def run_script(script_name: str, timeout: int = 240) -> tuple[bool, str]:
     script_path = SCRIPTS_DIR / script_name
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -57,3 +76,7 @@ def list_profiles() -> list[dict[str, str]]:
                 entry[k.strip()] = v.strip()
         out.append(entry)
     return out
+
+
+def check_profiles() -> tuple[bool, str]:
+    return run_script("check_profiles.sh", timeout=60)

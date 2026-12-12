@@ -1,7 +1,10 @@
 `include "waycache_defs.vh"
 
 // 顶层二路组相联片上缓存控制器
-module waycache_top (
+module waycache_top #(
+    // 双路同组同时命中冲突的处置选择：1=冲突拒交，0=冲突听路零
+    parameter WAYCLASH_REJECT = `WC_CONFLICT_REJECT_DEFAULT
+) (
     input  wire                  clk,
     input  wire                  rst_n,
 
@@ -17,6 +20,12 @@ module waycache_top (
     output reg  [`WC_DATA_W-1:0] rsp_rdata,
     output reg                   rsp_hit,
     output reg                   rsp_err,
+
+    // 冲突告警灯与策略观测
+    output wire                  conflict_lamp,
+    output wire                  conflict_policy_reject,
+    output wire                  conflict_delivered,
+    output wire                  dbg_conflict,
 
     // 下级慢存总线接口
     output reg                   mem_req_valid,
@@ -175,21 +184,32 @@ module waycache_top (
     wire                  hit_any;
     wire                  hit_way;
     wire                  dual_conflict;
+    wire                  conflict_deliver;
     wire [`WC_DATA_W-1:0] hit_rdata;
 
     hit_arbiter u_hit_arbiter (
-        .req_tag       (dec_tag),
-        .way0_tag      (way0_tag),
-        .way0_valid    (way0_valid),
-        .way0_data     (way0_data),
-        .way1_tag      (way1_tag),
-        .way1_valid    (way1_valid),
-        .way1_data     (way1_data),
-        .hit_any       (hit_any),
-        .hit_way       (hit_way),
-        .dual_conflict (dual_conflict),
-        .hit_rdata     (hit_rdata)
+        .req_tag         (dec_tag),
+        .way0_tag        (way0_tag),
+        .way0_valid      (way0_valid),
+        .way0_data       (way0_data),
+        .way1_tag        (way1_tag),
+        .way1_valid      (way1_valid),
+        .way1_data       (way1_data),
+        .wayclash_reject (WAYCLASH_REJECT),
+        .hit_any         (hit_any),
+        .hit_way         (hit_way),
+        .dual_conflict   (dual_conflict),
+        .conflict_deliver(conflict_deliver),
+        .hit_rdata       (hit_rdata)
     );
+
+    // 冲突告警灯：查表态遇到双路同时命中即点亮（两种策略都点亮示警）
+    reg  conflict_lamp_r;
+    reg  conflict_delivered_r;
+    assign conflict_lamp          = conflict_lamp_r;
+    assign conflict_policy_reject = WAYCLASH_REJECT;
+    assign conflict_delivered     = conflict_delivered_r;
+    assign dbg_conflict           = dual_conflict;
 
     // 最近最少用替换决策
     reg                  lru_touch_en;
@@ -587,6 +607,8 @@ module waycache_top (
             rsp_rdata      <= {`WC_DATA_W{1'b0}};
             rsp_hit        <= 1'b0;
             rsp_err        <= 1'b0;
+            conflict_lamp_r      <= 1'b0;
+            conflict_delivered_r <= 1'b0;
         end else begin
             rsp_valid <= 1'b0;
             rsp_err   <= 1'b0;
@@ -594,6 +616,9 @@ module waycache_top (
             case (state)
                 `WC_ST_IDLE: begin
                     if (req_valid) begin
+                        // 新事务起始复位告警灯与交付指示
+                        conflict_lamp_r      <= 1'b0;
+                        conflict_delivered_r <= 1'b0;
                         lat_op    <= req_op;
                         lat_addr  <= req_addr;
                         lat_wdata <= req_wdata;
@@ -609,12 +634,25 @@ module waycache_top (
                 end
 
                 `WC_ST_LOOKUP: begin
+                    if (dual_conflict) begin
+                        // 双路同时命中：无论采用哪种处置，冲突告警灯都必须点亮
+                        conflict_lamp_r <= 1'b1;
+                    end
                     if (hit_any) begin
-                        rsp_valid <= 1'b1;
                         rsp_hit   <= 1'b1;
-                        rsp_rdata <= (lat_op == `WC_OP_READ) ? hit_rdata : {`WC_DATA_W{1'b0}};
+                        rsp_valid <= 1'b1;
+                        if (!conflict_deliver) begin
+                            // 冲突旁路钩断开（冲突拒交）：返回一拍应答但不含成品数据字
+                            rsp_rdata <= {`WC_DATA_W{1'b0}};
+                            conflict_delivered_r <= 1'b0;
+                        end else begin
+                            // 单路正常命中 / 冲突听路零：正常交付读数
+                            rsp_rdata <= (lat_op == `WC_OP_READ) ? hit_rdata : {`WC_DATA_W{1'b0}};
+                            conflict_delivered_r <= (lat_op == `WC_OP_READ);
+                        end
                         state     <= `WC_ST_IDLE;
                     end else begin
+                        conflict_delivered_r <= 1'b0;
                         lat_victim_way <= victim_way_comb;
                         if (victim_valid_dirty) begin
                             wb_from_flush <= 1'b0;
